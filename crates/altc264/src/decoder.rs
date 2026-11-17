@@ -938,10 +938,26 @@ impl FrameJob {
     }
 }
 
+/// Most entries of a reuse list ([`keep_free`]).
+const KEEP: usize = 40;
+/// Most entries of a reuse list that nothing else holds: spares for the
+/// next pictures. More are let go, so that pictures held for a while (a
+/// player keeping frames while a menu is up, a slow consumer) do not leave
+/// a pool of their high-water mark behind them: 3D at 1080p is about 3 MB a
+/// picture and two views.
+const SPARE: usize = 6;
+
 /// Adds `x` to `list` of things to reuse once nothing else holds them,
-/// keeping the list bounded.
+/// keeping the list bounded: at most [`KEEP`] entries, of which at most
+/// [`SPARE`] free (the oldest free go first).
 fn keep_free<T>(list: &mut Vec<Arc<T>>, x: &Arc<T>) {
-    const KEEP: usize = 40;
+    let mut free = list.iter().filter(|p| Arc::strong_count(p) == 1).count();
+    while free > SPARE {
+        if let Some(i) = list.iter().position(|p| Arc::strong_count(p) == 1) {
+            list.remove(i);
+        }
+        free -= 1;
+    }
     if list.len() >= KEEP {
         // The oldest is likeliest free; drop one still in use otherwise.
         let i = list
@@ -2206,5 +2222,49 @@ mod drop_tests {
                 "view threads still running after drop"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    // Pictures held for a while (a player keeping frames while a menu is
+    // up) and then all let go: the reuse list keeps a few spares, not the
+    // high-water mark (it kept up to KEEP, about 120 MB a view in 3D).
+    #[test]
+    fn a_burst_of_held_pictures_leaves_only_spares_behind() {
+        let mut list: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..KEEP - 1 {
+            let p = Arc::new(vec![0u8; 16]);
+            keep_free(&mut list, &p);
+            held.push(p);
+        }
+        assert_eq!(list.len(), KEEP - 1);
+        held.clear();
+        // Decoding goes on: one picture at a time, each let go in turn.
+        for _ in 0..3 {
+            let p = Arc::new(vec![0u8; 16]);
+            keep_free(&mut list, &p);
+        }
+        let free = list.iter().filter(|p| Arc::strong_count(p) == 1).count();
+        assert!(free <= SPARE + 1, "{free} free pictures kept");
+        assert!(list.len() <= SPARE + 1, "{} entries kept", list.len());
+    }
+
+    // Pictures still held are not let go of by the list: they are reused
+    // once free, and the list never grows past KEEP.
+    #[test]
+    fn held_pictures_stay_listed_up_to_the_bound() {
+        let mut list: Vec<Arc<u32>> = Vec::new();
+        let mut held = Vec::new();
+        for i in 0..KEEP as u32 * 2 {
+            let p = Arc::new(i);
+            keep_free(&mut list, &p);
+            held.push(p);
+        }
+        assert_eq!(list.len(), KEEP);
+        assert!(list.iter().all(|p| Arc::strong_count(p) == 2));
     }
 }
